@@ -80,6 +80,6 @@ fn main() {
                 window.set_window_title("Kunio");
                 cx.new(|cx| Kunio::new(window, cx))
             })
-            .expect("Failed to open window");
+            .detach_and_log_err(cx);
         })
 }
