@@ -3945,6 +3945,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kunio-netstack"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.4",
+ "base64 0.23.1",
+ "cbc",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "httparse",
+ "md5",
+ "native-tls",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha1",
+ "smoltcp",
+ "ureq",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "kunio-openvpn"
 version = "0.1.0"
 dependencies = [
