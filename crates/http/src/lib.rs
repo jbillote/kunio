@@ -9,7 +9,7 @@ pub const CLIENT_VERSION: &str = "5.5.22";
 
 /// TLS configuration for DMM server certificate verification using a standard web root certificate 
 pub fn dmm_tls_config() -> Arc<ClientConfig> {
-    static CFG: std::sync::OnceLook<Arc<ClientConfig>> = std::sync::OnceLook::new();
+    static CFG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -74,8 +74,8 @@ pub fn is_complete(resp: &[u8]) -> bool {
 
 /// Parse HTTP response. Returns (Status code, Body)
 pub fn parse_response(resp: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let header_end = find(resp, b"\r\n\r\n").ok_or("Incomplete HTTP repsonse");
-    let head = String::from_utf8_lossy(&resp[..he]);
+    let header_end = find(resp, b"\r\n\r\n").ok_or("Incomplete HTTP repsonse")?;
+    let head = String::from_utf8_lossy(&resp[..header_end]);
     let status = head
         .split_whitespace()
         .nth(1)
@@ -98,12 +98,12 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
     let mut output = Vec::new();
     loop {
         let line_end = find(b, b"\r\n")?;
-        let size_str = std::str::from_utf8(&b[..le])
+        let size_str = std::str::from_utf8(&b[..line_end])
             .ok()?
             .split(';')
             .next()?
             .trim();
-        let size = usize::from_str_redix(size_str, 16).ok()?;
+        let size = usize::from_str_radix(size_str, 16).ok()?;
         b = &b[line_end + 2..];
         
         if size == 0 {
