@@ -328,3 +328,105 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
     getrandom::getrandom(&mut b).expect("OS random number generator");
     b
 }
+
+fn write_string(m: &mut Vec<u8>, s: &str) {
+    m.extend_from_slice(&((s.len() + 1) as u16).to_be_bytes());
+    m.extend_from_slice(s.as_bytes());
+    m.push(0);
+}
+
+fn parse_v4(s: &str) -> Option<[u8; 4]> {
+    s.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets())
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn unix_time() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Digest {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Digest {
+    fn parse(name: &str) -> Result<Self, String> {
+        match name.to_ascii_uppercase().replace('-', "").as_str() {
+            "SHA1" => Ok(Digest::Sha1),
+            "SHA256" => Ok(Digest::Sha256),
+            "SHA384" => Ok(Digest::Sha384),
+            "SHA512" => Ok(Digest::Sha512),
+            other => Err(format!("Auth {other} is not supported")),
+        }
+    }
+
+    fn algorithm(self) -> rhmac::Algorithm {
+        match self {
+            Digest::Sha1 => rhmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            Digest::Sha256 => rhmac::HMAC_SHA256,
+            Digest::Sha384 => rhmac::HMAC_SHA384,
+            Digest::Sha512 => rhmac::HMAC_SHA512,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Digest::Sha1 => 20,
+            Digest::Sha256 => 32,
+            Digest::Sha384 => 48,
+            Digest::Sha512 => 64,
+        }
+    }
+
+    fn key(self, material: &[u8]) -> rhmac::Key {
+        rhmac::Key::new(self.algorithm(), &material[..self.len()])
+    }
+}
+
+fn hmac_parts(key: &rhmac::Key, parts: &[&[u8]]) -> Vec<u8> {
+    let mut c = rhmac::Context::with_key(key);
+    for p in parts {
+        c.update(p);
+    }
+
+    c.sign().as_ref().to_vec()
+}
+
+// OpenVPN Key-Method-2 Key Generation
+fn p_hash<M: Mac + KeyInit>(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    let mac = |parts: &[&[u8]]| -> Vec<u8> {
+        let mut m = <M as Mac>::new_from_slice(secret).expect("HMAC Key");
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize().into_bytes().to_vec()
+    };
+    let mut out = Vec::with_capacity(len + 32);
+    let mut a = mac(&[seed]);
+    
+    while out.len() < len {
+        out.extend(mac(&[&a[..], seed]));
+        a = mac(&[&a[..]]);
+    }
+
+    out.truncate(len);
+    out
+}
+
+/// TLS 1.0 PRF; OpenVPN uses the same PRF
+fn prf(secret: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+    let half = secret.len().div_ceil(2);
+    let a = p_hash::<HmacMd5>(&secret[..half], seed, len);
+    let b = p_hash::<HmacSha1>(&secret[secret.len() - half ..], seed, len);
+
+    a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect()
+}
