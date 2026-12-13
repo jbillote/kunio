@@ -3906,6 +3906,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac",
  "httparse",
+ "kunio-http",
  "md-5",
  "native-tls",
  "ring",

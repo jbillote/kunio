@@ -21,3 +21,4 @@ smoltcp = { workspace = true }
 httparse = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+kunio-http = { workspace = true }
