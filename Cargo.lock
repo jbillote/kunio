@@ -3928,6 +3928,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac",
  "httparse",
+ "kunio-openvpn",
  "md-5",
  "native-tls",
  "ring",
