@@ -4,12 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-native-tls = { workspace = true }
-ureq = { workspace = true }
-base64 = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-webpki-roots = { workspace = true }
 ring = { workspace = true }
 ctr = { workspace = true }
 aes = { workspace = true }
@@ -18,8 +14,4 @@ hmac = { workspace = true }
 sha1 = { workspace = true }
 md-5 = { workspace = true }
 getrandom = { workspace = true }
-smoltcp = { workspace = true }
-httparse = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 kunio-netstack = { workspace = true }
