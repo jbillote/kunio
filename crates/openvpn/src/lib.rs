@@ -505,8 +505,8 @@ struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
 impl rustls::client::ResolvesClientCert for FixedClientCert {
     fn resolve(
         &self,
-        root_hint_subjects: &[&[u8]],
-        sigschemes: &[SignatureScheme],
+        _hints: &[&[u8]],
+        _schemes: &[SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>>
     {
         Some(self.0.clone())
@@ -945,3 +945,946 @@ fn cbc_decrypt(bits: usize, key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>,
 const FRAG_WHOLE: u32 = 0;
 const FRAG_YES_NOT_LAST: u32 = 1;
 const FRAG_YES_LAST: u32 = 2;
+
+/// Tunnel address information provided by the server
+#[derive(Clone, Debug)]
+pub struct PushInfo {
+    pub local_ip: [u8; 4],
+    pub prefix_len: u8,
+    pub gateway: Option<[u8; 4]>,
+    pub topology: String,
+    pub cipher: String,
+    pub peer_id: Option<u32>,
+    pub dns: Vec<[u8; 4]>,
+    pub compress: Compress,
+}
+
+struct Pending {
+    opcode: u8,
+    body: Vec<u8>,
+    pid: u32,
+    sent: Instant,
+    tries: u32,
+}
+
+pub struct ConnectOptions<'a> {
+    pub remote: &'a Remote,
+    /// TLS Server Name (VPN Gate: host.opengw.net)
+    pub tls_name: &'a str,
+    /// If true, the connection will be established only if the server certificate is verified by the CA in the configuration file
+    pub strict_verify: bool,
+    pub credentials: Option<(&'a str, &'a str)>,
+}
+
+pub struct Tunnel {
+    link: Link,
+    wrap: Wrap,
+    replay_pid: u32,
+    local_sid: [u8; 8],
+    remote_sid: Option<[u8; 8]>,
+    next_pid: u32,
+    next_remote_pid: u32,
+    unacked: Vec<Pending>,
+    reorder: BTreeMap<u32, Control>,
+    tls: ClientConnection,
+    plain: Vec<u8>,
+    key_material: Option<Vec<u8>>,
+    data: Option<DataCipher>,
+    data_pid: u32,
+    compress: Compress,
+    fragment: bool,
+    frags: HashMap<u8, BTreeMap<u8, Vec<u8>>>,
+    inbox: VecDeque<Vec<u8>>,
+    mtu: usize,
+    pub push: Option<PushInfo>,
+    /// VPN server certificate validation results. Communication with DMM is re-validated via a separate TLS connection within the tunnel.
+    pub server_cert_status: String,
+    pub server_options: String,
+    /// Number of data packets received, including keepalives, or the number of decryption failures
+    pub data_rx: u32,
+    pub data_rx_errors: u32,
+}
+
+fn options_string(config: &OvpnConfig, udp: bool) -> String {
+    let cipher = config.cipher.clone().unwrap_or_else(|| "AES-256-GCM".into());
+    let keysize = match cipher.as_str() {
+        c if c.starts_with("AES-128") => 128,
+        c if c.starts_with("AES-192") => 192,
+        _ => 256,
+    };
+    let mut s = format!(
+        "V4,dev-type tun,link-mtu 1559,tun-mtu 1500, proto {}",
+        if udp { "UDPv4" } else { "TCPv4_CLIENT" }
+    );
+    if config.compress == Compress::Lzo {
+        s.push_str(",comp-lzo");
+    }
+    s.push_str(&format!(
+        ",cipher {cipher},auth {},keysize {keysize}",
+        config.auth
+    ));
+    if config.tls_auth.is_some() {
+        s.push_str(",tls-auth");
+    }
+    s.push_str(",key-method 2, tls-client");
+
+    s
+}
+
+fn peer_info(config: &OvpnConfig) -> String {
+    // First, in the configuration file, set data-ciphers to only those that this client can use
+    let mut ciphers: Vec<&str> = config
+        .data_ciphers
+        .iter()
+        .map(String::as_str)
+        .chain(config.cipher.as_deref())
+        .filter(|c| SUPPORTED_CIPHERS.contains(c))
+        .collect();
+    for c in SUPPORTED_CIPHERS {
+        if !ciphers.contains(c) {
+            ciphers.push(c);
+        }
+    }
+
+    format!(
+        "IV_VER=2.6.12\nIV_PLAT=win\nIV_PROTO=2\nIV_NCP=2\nIV_CIPHERS={}\nIV_LZO_STUB=1\nIV_COMP_STUB=1\nIV_COMP_STUBv2=1\nIV_TCPNL=1\n",
+        ciphers.join(":"),
+    )
+}
+
+impl Tunnel {
+    /// Connect to the VPN Gate server (First remote connection. Only the results of the certificate verification are recorded)
+    pub fn connect(config: &OvpnConfig, tls_name: &str, log: &mut dyn FnMut(String)) -> Result<Tunnel, String> {
+        let remote = config.remotes.first().ok_or("Remote missing")?;
+
+        Self::connect_with(
+            config,
+            &ConnectOptions {
+                remote,
+                tls_name,
+                strict_verify: false,
+                credentials: None,
+            },
+            log,
+        )
+    }
+
+    /// Continue until you connect to the VPN server and receive the tunnel address
+    fn connect_with(config: &OvpnConfig, options: &ConnectOptions, log: &mut dyn FnMut(String)) -> Result<Tunnel, String>  {
+        if config.auth_user_pass && options.credentials.is_none() {
+            return Err("VPN username and password are required".into());
+        }
+        let addr = (options.remote.host.as_str(), options.remote.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("{}: The address could not be found {e}", options.remote.host))?
+            .min_by_key(|a| !a.is_ipv4())
+            .ok_or_else(|| format!("{}: The address could not be found", options.remote.host))?;
+        let link = Link::open(addr, options.remote.udp)?;
+        log(format!("{} connected to {addr}", if options.remote.udp { "UDP" } else { "TCP" }));
+
+        let status = Arc::new(Mutex::new(String::from("Not checked")));
+        let tls_config = build_tls_config(config, status.clone(), options.strict_verify)?;
+        let name = ServerName::try_from(options.tls_name.to_string())
+            .map_err(|e| format!("Server name: {e}"))?;
+        let tls = ClientConnection::new(Arc::new(tls_config), name).map_err(|e| format!("TLS init {e}"))?;
+        let mtu = match config.fragment {
+            Some(f) => DEFAULT_MTU.min(f.saturating_sub(100).max(756)),
+            None => DEFAULT_MTU,
+        };
+        
+        let mut tunnel = Tunnel {
+            link,
+            wrap: Wrap::new(config)?,
+            replay_pid: 1,
+            local_sid: rand_bytes(),
+            remote_sid: None,
+            next_pid: 0,
+            next_remote_pid: 0,
+            unacked: Vec::new(),
+            reorder: BTreeMap::new(),
+            tls,
+            plain: Vec::new(),
+            key_material: None,
+            data: None,
+            data_pid: 1,
+            compress: config.compress,
+            fragment: config.fragment.is_some(),
+            frags: HashMap::new(),
+            inbox: VecDeque::new(),
+            mtu,
+            push: None,
+            server_cert_status: String::new(),
+            server_options: String::new(),
+            data_rx: 0,
+            data_rx_errors: 0,
+        };
+
+        // Start session
+        tunnel.send_control(OP_HARD_RESET_CLIENT_V2, &[])?;
+        tunnel.wait_for(Duration::from_secs(10), "No reply to session reset", |t| {
+            Ok(t.remote_sid.is_some())
+        })?;
+        log("Session reset acknowledged".to_string());
+
+        // Control channel TLS
+        tunnel.flush_tls()?;
+        tunnel.wait_for(Duration::from_secs(20), "TLS handshake timed out", |t| {
+            t.flush_tls()?;
+            Ok(!t.tls.is_handshaking())
+        })?;
+        tunnel.server_cert_status = status.lock().unwrap().clone();
+        log(format!(
+            "TLS handshake done ({:?}); VPN server certificate {}",
+            tunnel.tls
+                .protocol_version()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_default(),
+            tunnel.server_cert_status
+        ));
+
+        // key-method 2 key exchange
+        // Username and password are also sent here
+        let pre_master: [u8; 48] = rand_bytes();
+        let r1: [u8; 32] = rand_bytes();
+        let r2: [u8; 32] = rand_bytes();
+        let mut m = vec![0u8, 0, 0, 0, 2];
+        m.extend_from_slice(&pre_master);
+        m.extend_from_slice(&r1);
+        m.extend_from_slice(&r2);
+        write_string(&mut m, &options_string(config, options.remote.udp));
+
+        match options.credentials {
+            Some((u, p)) => {
+                write_string(&mut m, u);
+                write_string(&mut m, p);
+            }
+            None => m.extend_from_slice(&[0, 0, 0, 0]),
+        }
+
+        write_string(&mut m, &peer_info(config));
+        tunnel.tls
+            .writer()
+            .write_all(&m)
+            .map_err(|e| format!("TLS write: {e}"))?;
+        tunnel.flush_tls()?;
+
+        let mut randoms = None;
+        tunnel.wait_for(Duration::from_secs(15), "No key exchange reply", |t| {
+            randoms = t.take_server_key_method()?;
+            Ok(randoms.is_some())
+        })?;
+        let (sr1, sr2) = randoms.unwrap();
+        tunnel.key_material = Some(tunnel.derive_key_material(&pre_master, &r1, &r2, &sr1, &sr2));
+        log(format!("Key exchange done; server options: {}", tunnel.server_options));
+
+        // Receive tunnel address and data channel settings
+        // If the message is long, it will be split into multiple push-continuation messages
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut next_request = Instant::now();
+        let mut options: Vec<String> = Vec::new();
+
+        loop {
+            let mut done = false;
+
+            while let Some(r) = tunnel.take_control_message("PUSH_REPLY")? {
+                let body = r.trim_start_matches("PUSH_REPLY").trim_start_matches(',');
+                let mut more = false;
+
+                for o in body.split(',') {
+                    if o.trim() == "push-continuation 2" {
+                        more = true;
+                    } else if !o.trim().starts_with("push-continuation") {
+                        options.push(o.trim().to_string());
+                    }
+                }
+
+                done = !more;
+            }
+
+            if done {
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("No PUSH_REPLY from server".into());
+            }
+            if now >= next_request && options.is_empty() {
+                tunnel.tls
+                    .writer()
+                    .write_all(b"PUSH_REQUEST\0")
+                    .map_err(|e| format!("TLS write: {e}"))?;
+                tunnel.flush_tls()?;
+                next_request = now + Duration::from_secs(3);
+            }
+            tunnel.retransmit()?;
+
+            if let Some(p) = tunnel
+                .link
+                .recv_until((now + Duration::from_millis(300)).min(deadline))?
+            {
+                tunnel.handle_packet(p)?;
+            }
+        }
+
+        tunnel.apply_push(config, &options)?;
+        let push = tunnel.push.clone().unwrap();
+        log(format!(
+            "Tunnel address {}/{} (gateway {:?}, cipher {}, peer-id {:?}, compress {:?}",
+            std::net::Ipv4Addr::from(push.local_ip),
+            push.prefix_len,
+            push.gateway.map(std::net::Ipv4Addr::from),
+            push.cipher,
+            push.peer_id,
+            push.compress
+        ));
+
+        Ok(tunnel)
+    }
+
+    /// Wait while receiving packets until the conditions are met.
+    /// Retransmit if using UDP.
+    fn wait_for(&mut self, limit: Duration, timeout_msg: &str, mut done: impl FnMut(&mut Tunnel) -> Result<bool, String>) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+
+        loop {
+            if done(self)? {
+                return Ok(());
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(timeout_msg.to_string());
+            }
+            self.retransmit()?;
+
+            if let Some(p) = self
+                .link
+                .recv_until((now + Duration::from_millis(300)).min(deadline))?
+            {
+                self.handle_packet(p)?;
+            }
+        }
+    }
+
+    fn send_raw(&mut self, opcode: u8, body: &[u8]) -> Result<(), String> {
+        let packet = self
+            .wrap
+            .wrap(opcode << 3, &self.local_sid, body, &mut self.replay_pid);
+        self.link.send(&packet)
+    }
+
+    /// Send a control packet that requires ack
+    fn send_control(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut body = Vec::with_capacity(5 + payload.len());
+        // ack is sent separately as P_ACK_V1
+        body.push(0);
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.extend_from_slice(payload);
+        self.send_raw(opcode, &body)?;
+
+        if self.link.is_udp() {
+            self.unacked.push(Pending {
+                opcode,
+                body,
+                pid,
+                sent: Instant::now(),
+                tries: 1,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn send_ack(&mut self, pid: u32) -> Result<(), String> {
+        let Some(remote) = self.remote_sid else {
+            return Ok(());
+        };
+        let mut body = Vec::with_capacity(13);
+        body.push(1);
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.extend_from_slice(&remote);
+        
+        self.send_raw(OP_ACK_V1, &body)
+    }
+
+    /// Resend control packets without ack in UDP
+    fn retransmit(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+
+        for p in &mut self.unacked {
+            if now.duration_since(p.sent) >= RETRANSMIT_AFTER {
+                if p.tries >= 12 {
+                    return Err("VPN server not responding".into());
+                }
+
+                p.sent = now;
+                p.tries += 1;
+                due.push((p.opcode, p.body.clone()));
+            }
+        }
+
+        for (op, body) in due {
+            self.send_raw(op, &body)?;
+        }
+
+        Ok(())
+    }
+
+    fn flush_tls(&mut self) -> Result<(), String> {
+        while self.tls.wants_write() {
+            let mut out = Vec::new();
+            self.tls
+                .write_tls(&mut out)
+                .map_err(|e| format!("TLS write: {e}"))?;
+            
+            for chunk in out.chunks(CONTROL_CHUNK) {
+                self.send_control(OP_CONTROL_V1, chunk)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_packet(&mut self, p: Vec<u8>) -> Result<(), String> {
+        if p.is_empty() {
+            return Ok(());
+        }
+
+        let opcode = p[0] >> 3;
+        if opcode == OP_DATA_V1 || opcode == OP_DATA_V2 {
+            let r = self.decrypt_data(&p);
+
+            match &r {
+                Ok(Some(_)) => self.data_rx += 1,
+                Err(_) => self.data_rx_errors += 1,
+                _ => {}
+            }
+
+            if let Some(ip) = r? {
+                if ip.as_slice() != PING_MAGIC {
+                    self.inbox.push_back(ip);
+                }
+            }
+
+            return Ok(());
+        }
+
+        if p[0] & 7 != 0 {
+            // Other key numbers are not used
+            return Ok(());
+        }
+
+        let raw = match self.wrap.unwrap(&p) {
+            Ok(r) => r,
+            Err(e) if self.remote_sid.is_none() => return Err(e),
+            // Broken packets received after the connection is established are discarded
+            Err(_) => return Ok(()),
+        };
+        let c = parse_control(&raw).ok_or("Malformed control packet")?;
+        
+        if !c.acks.is_empty() {
+            self.unacked.retain(|u| !c.acks.contains(&u.pid));
+        }
+
+        let Some(pid) = c.pid else {
+            // P_ACK_V1
+            return Ok(());
+        };
+
+        if self.remote_sid.is_none() {
+            if c.opcode != OP_HARD_RESET_SERVER_V2 {
+                return Ok(());
+            }
+
+            self.remote_sid = Some(c.sid);
+        }
+
+        self.send_ack(pid)?;
+
+        if pid < self.next_remote_pid {
+            // Re-transmitted duplicate packets
+            return Ok(());
+        }
+
+        self.reorder.insert(pid, c);
+
+        while let Some(c) = self.reorder.remove(&self.next_remote_pid) {
+            self.next_remote_pid += 1;
+
+            if c.opcode == OP_CONTROL_V1 {
+                let mut rd: &[u8] = &c.payload;
+
+                while !rd.is_empty() {
+                    self.tls
+                        .read_tls(&mut rd)
+                        .map_err(|e| format!("TLS read: {e}"))?;
+                    self.tls
+                        .process_new_packets()
+                        .map_err(|e| format!("TLS: {e}"))?;
+                }
+
+                let mut buf = [0u8; 4096];
+
+                loop {
+                    match self.tls.reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => self.plain.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(format!("TLS plaintext: {e}")),
+                    }
+                }
+            } else if c.opcode == OP_CONTROL_SOFT_RESET_V1 {
+                // Ignore request for renegotiation
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Extract two random numbers from the server's key-method 2 response
+    fn take_server_key_method(&mut self) -> Result<Option<ServerRandoms>, String> {
+        let p = &self.plain;
+        if p.len() < 71 {
+            if let Some(pos) = p.iter().position(|&b| b == 0) {
+                if p.starts_with(b"AUTH_FAILED") {
+                    let msg = String::from_utf8_lossy(&p[..pos]).into_owned();
+                    return Err(format!("Server refused: {msg}"));
+                }
+            }
+
+            return Ok(None);
+        }
+
+        if p[0..4] != [0, 0, 0, 0] || p[4] != 2 {
+            if p.starts_with(b"AUTH_FAILED") {
+                let end = p.iter().position(|&b| b == 0).unwrap_or(p.len());
+                return Err(format!("Server refused: {}", String::from_utf8_lossy(&p[..end])));
+            }
+
+            return Err(format!("Unexpected key exchange message (starts {:02x?})", &p[..5]));
+        }
+
+        let olen = u16::from_be_bytes([p[69], p[70]]) as usize;
+
+        if p.len() < 71 + olen {
+            return Ok(None);
+        }
+
+        let mut r1 = [0u8; 32];
+        r1.copy_from_slice(&p[5..37]);
+        let mut r2 = [0u8; 32];
+        r2.copy_from_slice(&p[37..69]);
+        self.server_options = String::from_utf8_lossy(&p[71..71 + olen])
+            .trim_end_matches('\0')
+            .to_string();
+        // Skip ID, password, and peer-info fields sent by the server
+        let mut offset = 71 + olen;
+
+        for _ in 0..3 {
+            if p.len() >= offset + 2 {
+                let n = u16::from_be_bytes([p[offset], p[offset + 1]]) as usize;
+
+                if p.len() >= offset + 2 + n && (n == 0 || p[offset + 1 + n] == 0) {
+                    offset += 2 + n;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        self.plain.drain(..offset);
+
+        Ok(Some((r1, r2)))
+    }
+
+    /// Extract messages from the control channel. Messages are NUL-terminated strings that begin with prefix.
+    fn take_control_message(&mut self, prefix: &str) -> Result<Option<String>, String> {
+        while let Some(pos) = self.plain.iter().position(|&b| b == 0) {
+            let message = String::from_utf8_lossy(&self.plain[..pos]).into_owned();
+            self.plain.drain(..=pos);
+
+            if message.starts_with("AUTH_FAILED") {
+                return Err(format!("Server refused: {message}"));
+            }
+
+            if message.starts_with(prefix) {
+                return Ok(Some(message));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn derive_key_material(&self, pre: &[u8; 48], cr1: &[u8; 32], cr2: &[u8; 32], sr1: &[u8; 32], sr2: &[u8; 32]) -> Vec<u8> {
+        let mut seed = b"OpenVPN master secret".to_vec();
+        seed.extend_from_slice(cr1);
+        seed.extend_from_slice(sr1);
+        let master = prf(pre, &seed, 48);
+        let mut seed = b"OpenVPN key expansion".to_vec();
+        seed.extend_from_slice(cr2);
+        seed.extend_from_slice(sr2);
+        seed.extend_from_slice(&self.local_sid);
+        seed.extend_from_slice(&self.remote_sid.unwrap_or_default());
+
+        prf(&master, &seed, 256)
+    }
+
+    fn apply_push(&mut self, config: &OvpnConfig, options: &[String]) -> Result<(), String> {
+        let mut ip = None;
+        let mut second = None;
+        let mut gw = None;
+        let mut topology = String::from("net30");
+        let mut cipher = config.cipher.clone();
+        let mut auth = config.auth.clone();
+        let mut peer_id = None;
+        let mut dns = Vec::new();
+
+        for option in options {
+            let parts: Vec<&str> = option.split_whitespace().collect();
+
+            match parts.first().copied() {
+                Some("ifconfig") => {
+                    ip = parts.get(1).and_then(|s| parse_v4(s));
+                    second = parts.get(2).and_then(|s| parse_v4(s));
+                }
+                Some("route-gateway") => gw = parts.get(1).and_then(|s| parse_v4(s)),
+                Some("topology") => topology = parts.get(1).copied().unwrap_or("").to_string(),
+                Some("comp-lzo") => self.compress = Compress::Lzo,
+                Some("compress") => {
+                    self.compress = if parts.get(1) == Some(&"stub-v2") {
+                        Compress::StubV2
+                    } else {
+                        Compress::Stub
+                    }
+                }
+                Some("cipher") => cipher = parts.get(1).map(|c| c.to_ascii_uppercase()),
+                Some("auth") => {
+                    if let Some(a) = parts.get(1) {
+                        auth = a.to_ascii_uppercase();
+                    }
+                }
+                Some("peer-id") => peer_id = parts.get(1).and_then(|n| n.parse().ok()),
+                Some("dhcp-option") if parts.get(1) == Some(&"DNS") => {
+                    if let Some(a) = parts.get(2).and_then(|s| parse_v4(s)) {
+                        dns.push(a);
+                    }
+                }
+                Some("key-derivation") => {
+                    return Err("Server requires key-derivation tls-ekm (not supported)".into())
+                }
+                _ => {}
+            }
+        }
+
+        let cipher = cipher
+            .ok_or("No data cipher specified (BF-CBC is not supported)".to_string())?;
+        let key_material = self.key_material.as_ref().ok_or("No key material")?;
+        self.data = Some(DataCipher::new(&cipher, &auth, key_material)?);
+        let ip = ip.ok_or("No ifconfig in PUSH_REPLY")?;
+        let (prefix_len, gateway) = match second {
+            Some(mask) if mask[0] == 255 => {
+                let bits = u32::from_be_bytes(mask).count_ones() as u8;
+                let net = u32::from_be_bytes(ip) & u32::from_be_bytes(mask);
+                (bits, gw.or(Some((net + 1).to_be_bytes())))
+            }
+            Some(peer) => (32, gw.or(Some(peer))),
+            None => (32, gw),
+        };
+
+        self.push = Some(PushInfo {
+            local_ip: ip,
+            prefix_len,
+            gateway,
+            topology,
+            cipher,
+            peer_id,
+            dns,
+            compress: self.compress,
+        });
+
+        Ok(())
+    }
+
+    fn data_header(&self) -> Vec<u8> {
+        match self.push.as_ref().and_then(|p| p.peer_id) {
+            Some(id) => {
+                let b = id.to_be_bytes();
+                vec![OP_DATA_V2 << 3, b[1], b[2], b[3]]
+            }
+            None => vec![OP_DATA_V1 << 3],
+        }
+    }
+
+    fn decrypt_data(&mut self, p: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let Some(data) = self.data.as_ref() else {
+            return Ok(None);
+        };
+        let v2 = p[0] >> 3 == OP_DATA_V2;
+        let offset = if v2 { 4 } else { 1 };
+        let inner = match data {
+            DataCipher::Cbc {
+                bits,
+                dec,
+                digest,
+                dec_mac,
+                ..
+            } => {
+                let h = digest.len();
+                
+                if p.len() < offset + h + 16 + 16 {
+                    return Err("Short data packet".into());
+                }
+
+                let (tag, rest) = p[offset..].split_at(h);
+                
+                if !ct_eq(&hmac_parts(dec_mac, &[rest]), tag) {
+                    return Err("Data packet failed authentication (key mismatch)".into());
+                }
+
+                let (iv, ct) = rest.split_at(16);
+                let plain = cbc_decrypt(*bits, dec, iv, ct)?;
+
+                if plain.len() < 4 {
+                    return Err("Short data plaintext".into());
+                }
+
+                plain[4..].to_vec()
+            }
+            DataCipher::Aead { dec, dec_iv, .. } => {
+                if p.len() < offset + 4 + 16 {
+                    return Err("Short data packet".into());
+                }
+
+                let pid = &p[offset..offset + 4];
+                let tag = &p[offset + 4..offset + 20];
+                let mut buffer = [&p[offset + 20..], tag].concat();
+                let mut nonce = [0u8; 12];
+                nonce[..4].copy_from_slice(pid);
+                nonce[4..].copy_from_slice(dec_iv);
+                let aad = if v2 {
+                    [&p[..4], pid].concat()
+                } else {
+                    pid.to_vec()
+                };
+                let plain = dec
+                    .open_in_place(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad),
+                        &mut buffer,
+                    )
+                    .map_err(|_| "Data packet failed authentication (key mismatch)")?;
+
+                plain.to_vec()
+            }
+        };
+        let Some(inner) = self.defragment(inner)? else {
+            return Ok(None);
+        };
+
+        self.decompress(inner).map(Some)
+    }
+
+    fn defragment(&mut self, mut buffer: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+        if !self.fragment {
+            return Ok(Some(buffer));
+        }
+
+        if buffer.len() < 4 {
+            return Err("Short fragment".into());
+        }
+
+        let header = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+        buffer.drain(..4);
+        let kind = header & 3;
+        let seq = ((header >> 2) & 0xFF) as u8;
+        let id = ((header >> 10) & 0x1F) as u8;
+
+        match kind {
+            FRAG_WHOLE => Ok(Some(buffer)),
+            FRAG_YES_NOT_LAST => {
+                if self.frags.len() > 16 {
+                    self.frags.clear();
+                }
+
+                self.frags.entry(seq).or_default().insert(id, buffer);
+
+                Ok(None)
+            }
+            FRAG_YES_LAST => {
+                let mut parts = self.frags.remove(&seq).unwrap_or_default();
+                parts.insert(id, buffer);
+
+                if parts.len() != id as usize + 1 {
+                    // Data loss - discarded (TCP resends)
+                    return Ok(None);
+                }
+
+                Ok(Some(parts.into_values().flatten().collect()))
+            }
+            // FRAG_TEST
+            _ => Ok(None),
+        }
+    }
+
+    fn decompress(&self, buffer: Vec<u8>) -> Result<Vec<u8>, String> {
+        if self.compress == Compress::None || buffer.is_empty() {
+            return Ok(buffer);
+        }
+
+        match buffer[0] {
+            0xFA => Ok(buffer[1..].to_vec()),
+            0xFB if buffer.len() >= 2 => {
+                let mut v = buffer;
+                let last = v.pop().unwrap();
+                v[0] = last;
+
+                Ok(v)
+            }
+            0x50 if self.compress == Compress::StubV2 && buffer.len() >= 2 => {
+                if buffer[1] != 0 {
+                    return Err("Compressed data packet (not supported)".into());
+                }
+
+                Ok(buffer[2..].to_vec())
+            }
+            x if self.compress == Compress::StubV2 || x >> 4 == 4 => Ok(buffer),
+            x => Err(format!("Compressed data packet (0x{x:02x}) not supported")),
+        }
+    }
+
+    fn frame_inner(&self, ip: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(ip.len() + 8);
+
+        if self.fragment {
+            v.extend_from_slice(&FRAG_WHOLE.to_be_bytes());
+        }
+
+        match self.compress {
+            Compress::None => v.extend_from_slice(ip),
+            Compress::Lzo => {
+                v.push(0xFA);
+                v.extend_from_slice(ip);
+            }
+            Compress::Stub => {
+                if let Some((first, rest)) = ip.split_first() {
+                    v.push(0xFB);
+                    v.extend_from_slice(rest);
+                    v.push(*first);
+                }
+            }
+            Compress::StubV2 => {
+                if ip.first() == Some(&0x50) {
+                    v.extend_from_slice(&[0x50, 0x00]);
+                }
+
+                v.extend_from_slice(ip);
+            }
+        }
+
+        v
+    }
+
+    /// Encrypt an IP packet and send it to the server
+    pub fn send_ip(&mut self, ip: &[u8]) -> Result<(), String> {
+        let pid = self.data_pid;
+        self.data_pid = self.data_pid.wrapping_add(1);
+        let inner = self.frame_inner(ip);
+        let header = self.data_header();
+        let data = self.data.as_ref().ok_or("Data channel not ready")?;
+        let packet = match data {
+            DataCipher::Cbc { bits, enc, enc_mac, .. } => {
+                let mut plain = Vec::with_capacity(inner.len() + 4);
+                plain.extend_from_slice(&pid.to_be_bytes());
+                plain.extend_from_slice(&inner);
+                let iv: [u8; 16] = rand_bytes();
+                let ct = cbc_encrypt(*bits, enc, &iv, &plain);
+                let tag = hmac_parts(enc_mac, &[&iv, &ct]);
+
+                [header, tag, iv.to_vec(), ct].concat()
+            }
+            DataCipher::Aead { enc, enc_iv, .. } => {
+                let pidb = pid.to_be_bytes();
+                let mut nonce = [0u8; 12];
+                nonce[..4].copy_from_slice(&pidb);
+                nonce[4..].copy_from_slice(enc_iv);
+                let aad = if header.len() == 4 {
+                    [&header[..], &pidb].concat()
+                } else {
+                    pidb.to_vec()
+                };
+                let mut buffer = inner;
+                let tag = enc
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce),
+                        Aad::from(aad),
+                        &mut buffer,
+                    )
+                    .map_err(|_| "Encrypt failed")?;
+
+                [header, pidb.to_vec(), tag.as_ref().to_vec(), buffer].concat()
+            }
+        };
+
+        self.link.send(&packet)
+    }
+
+    /// Wait up to wait seconds to process packets received from the server
+    pub fn pump(&mut self, wait: Duration) -> Result<(), String> {
+        let mut deadline = Instant::now() + wait;
+
+        for _ in 0..256 {
+            match self.link.recv_until(deadline)? {
+                Some(p) => {
+                    // Once a connection is established, a single corrupted data packet
+                    // does not cause the entire connection to be terminated
+                    if let Err(e) = self.handle_packet(p) {
+                        if !e.contains("authentication") && !e.contains("padding") {
+                            return Err(e);
+                        }
+                    }
+                }
+                None => break,
+            }
+
+            deadline = Instant::now() + Duration::from_millis(1);
+        }
+
+        Ok(())
+    }
+
+    /// Retrieve a single decrypted IP packet
+    pub fn take_inbound(&mut self) -> Option<Vec<u8>> {
+        self.inbox.pop_front()
+    }
+}
+
+impl IpTunnel for Tunnel {
+    fn address(&self) -> TunnelAddr {
+        let p = self.push.as_ref().expect("Connected tunnel");
+
+        TunnelAddr {
+            local_ip: p.local_ip,
+            prefix_len: p.prefix_len,
+            gateway: p.gateway,
+            mtu: self.mtu,
+            dns: p.dns.clone(),
+        }
+    }
+
+    fn send_ip(&mut self, ip: &[u8]) -> Result<(), String> {
+        Tunnel::send_ip(self, ip)
+    }
+
+    fn pump(&mut self, wait: Duration) -> Result<(), String> {
+        Tunnel::pump(self, wait)
+    }
+
+    fn take_inbound(&mut self) -> Option<Vec<u8>> {
+        Tunnel::take_inbound(self)
+    }
+}
