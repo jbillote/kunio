@@ -1,5 +1,5 @@
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::*;
 
@@ -35,9 +35,7 @@ impl Render for Kunio {
             .child(
                 // Select's root element is `size_full`, so give it a sized
                 // wrapper; otherwise it fills the column's full height.
-                div()
-                    .w(px(240.))
-                    .child(Select::new(&self.connection))
+                div().w(px(240.)).child(Select::new(&self.connection)),
             )
             .child("DMM")
             .child(
@@ -46,40 +44,30 @@ impl Render for Kunio {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Button::new("login")
-                            .primary()
-                            .label("Login")
-                    )
-                    .child(
-                        Button::new("browser")
-                            .primary()
-                            .label("Browser")
-                    )
+                    .child(Button::new("login").primary().label("Login"))
+                    .child(Button::new("browser").primary().label("Browser")),
             )
-            .child(
-                Button::new("start")
-                    .primary()
-                    .label("Start Game")
-            )
+            .child(Button::new("start").primary().label("Start Game"))
     }
 }
 
 fn main() {
-    application()
-        .with_assets(assets::Assets)
-        .run(|cx| {
-            init(cx);
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
 
-            let bounds = Bounds::centered(None, size(px(420.), px(860.)), cx);
-            
-            open_window(WindowOptions {
+        let bounds = Bounds::centered(None, size(px(420.), px(860.)), cx);
+
+        open_window(
+            WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
-            }, cx, |window, cx| {
+            },
+            cx,
+            |window, cx| {
                 window.set_window_title("Kunio");
                 cx.new(|cx| Kunio::new(window, cx))
-            })
-            .detach_and_log_err(cx);
-        })
+            },
+        )
+        .detach_and_log_err(cx);
+    })
 }

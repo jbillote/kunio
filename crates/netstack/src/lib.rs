@@ -51,14 +51,18 @@ struct TxTok<'a>(&'a mut VecDeque<Vec<u8>>);
 
 impl phy::RxToken for RxTok {
     fn consume<R, F>(mut self, f: F) -> R
-    where F: FnOnce(&mut [u8]) -> R, {
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
         f(&mut self.0)
     }
 }
 
 impl<'a> phy::TxToken for TxTok<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
-    where F: FnOnce(&mut [u8]) -> R, {
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
         let mut b = vec![0u8; len];
         let r = f(&mut b);
         self.0.push_back(b);
@@ -67,8 +71,14 @@ impl<'a> phy::TxToken for TxTok<'a> {
 }
 
 impl Device for QueueDevice {
-    type RxToken<'a> = RxTok where Self: 'a;
-    type TxToken<'a> = TxTok<'a> where Self: 'a;
+    type RxToken<'a>
+        = RxTok
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = TxTok<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _t: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let p = self.rx.pop_front()?;
@@ -122,7 +132,7 @@ fn dns_skip_name(m: &[u8], mut offset: usize) -> Option<usize> {
         if len == 0 {
             return Some(offset + 1);
         }
-        
+
         if len & 0xC0 == 0xC0 {
             return Some(offset + 2);
         }
@@ -156,7 +166,7 @@ fn dns_answer(raw: &[u8], id: [u8; 2]) -> Result<Ipv4Addr, String> {
         let h = m.get(offset..offset + 10).ok_or("Bad DNS response")?;
         let (rtype, rdlen) = (
             u16::from_be_bytes([h[0], h[1]]),
-            u16::from_be_bytes([h[8], h[9]]) as usize
+            u16::from_be_bytes([h[8], h[9]]) as usize,
         );
         offset += 10;
 
@@ -199,12 +209,12 @@ impl TunnelStack {
             mtu: push.mtu,
         };
         let mut config = Config::new(HardwareAddress::Ip);
-        let mut seed = [0u8;  8];
+        let mut seed = [0u8; 8];
         getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
         config.random_seed = u64::from_le_bytes(seed);
         let mut interface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
         interface.update_ip_addrs(|addrs| {
-            let _ =  addrs.push(IpCidr::new(
+            let _ = addrs.push(IpCidr::new(
                 IpAddress::v4(ip[0], ip[1], ip[2], ip[3]),
                 push.prefix_len,
             ));
@@ -215,7 +225,9 @@ impl TunnelStack {
             .unwrap_or([ip[0], ip[1], ip[2], if ip[3] == 1 { 2 } else { 1 }]);
         interface
             .routes_mut()
-            .add_default_ipv4_route(Ipv4Address::new(gateway[0], gateway[1], gateway[2], gateway[3]))
+            .add_default_ipv4_route(Ipv4Address::new(
+                gateway[0], gateway[1], gateway[2], gateway[3],
+            ))
             .map_err(|e| format!("Route: {e:?}"))?;
 
         Ok(Self {
@@ -250,7 +262,7 @@ impl TunnelStack {
                 )
                 .and_then(|raw| http::parse_response(&raw))
                 .and_then(|(_, body)| {
-                    let value: serde_json::Value = 
+                    let value: serde_json::Value =
                         serde_json::from_slice(&body).map_err(|e| e.to_string())?;
                     value["Answer"]
                         .as_array()
@@ -284,16 +296,17 @@ impl TunnelStack {
                 b
             };
             let query = dns_query(host, id);
-            let answer = self.request_ip_until(
-                server,
-                "",
-                53,
-                None,
-                &query,
-                Duration::from_secs(6),
-                dns_tcp_complete,
-            )
-            .and_then(|raw| dns_answer(&raw, id));
+            let answer = self
+                .request_ip_until(
+                    server,
+                    "",
+                    53,
+                    None,
+                    &query,
+                    Duration::from_secs(6),
+                    dns_tcp_complete,
+                )
+                .and_then(|raw| dns_answer(&raw, id));
             match answer {
                 Ok(addr) => {
                     self.hosts.insert(host.to_string(), addr);
@@ -313,7 +326,8 @@ impl TunnelStack {
     /// Send packets through the tunnel and route packets coming from the tunnel through the stack
     fn step(&mut self) -> Result<(), String> {
         let now = self.now();
-        self.interface.poll(now, &mut self.device, &mut self.sockets);
+        self.interface
+            .poll(now, &mut self.device, &mut self.sockets);
         while let Some(p) = self.device.tx.pop_front() {
             self.tunnel.send_ip(&p)?;
         }
@@ -322,7 +336,8 @@ impl TunnelStack {
             .poll_delay(now, &self.sockets)
             .map(|d| Duration::from_millis(d.total_millis()))
             .unwrap_or(Duration::from_millis(20));
-        self.tunnel.pump(delay.clamp(Duration::from_millis(1), Duration::from_millis(20)))?;
+        self.tunnel
+            .pump(delay.clamp(Duration::from_millis(1), Duration::from_millis(20)))?;
         while let Some(p) = self.tunnel.take_inbound() {
             self.device.rx.push_back(p);
         }
@@ -355,7 +370,7 @@ impl TunnelStack {
         port: u16,
         tls: Option<Arc<ClientConfig>>,
         request: &[u8],
-        timeout: Duration
+        timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         self.request_ip_until(ip, host, port, tls, request, timeout, http::is_complete)
     }
@@ -381,18 +396,19 @@ impl TunnelStack {
         getrandom::getrandom(&mut r).map_err(|e| e.to_string())?;
         let local_port = 49152 + (u16::from_le_bytes(r) % 16000);
 
-        socket.connect(
-            self.interface.context(),
-            (IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port),
-            local_port,
-        )
-        .map_err(|e| format!("TCP connect: {e:?}"))?;
+        socket
+            .connect(
+                self.interface.context(),
+                (IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port),
+                local_port,
+            )
+            .map_err(|e| format!("TCP connect: {e:?}"))?;
         let h = self.sockets.add(socket);
         let result = self.exchange(h, host, tls, request, timeout, complete);
         self.sockets.get_mut::<tcp::Socket>(h).abort();
         let _ = self.step();
         self.sockets.remove(h);
-        
+
         result
     }
 
@@ -410,7 +426,8 @@ impl TunnelStack {
             Some(config) => {
                 let name = ServerName::try_from(host.to_string())
                     .map_err(|e| format!("Server name: {e}"))?;
-                let mut c = ClientConnection::new(config, name).map_err(|e| format!("TLS init: {e}"))?;
+                let mut c =
+                    ClientConnection::new(config, name).map_err(|e| format!("TLS init: {e}"))?;
                 c.writer()
                     .write_all(request)
                     .map_err(|e| format!("TLS write: {e}"))?;
@@ -515,7 +532,7 @@ impl TunnelStack {
                 } else {
                     "Connection refused"
                 }
-            .into());
+                .into());
             }
         }
     }

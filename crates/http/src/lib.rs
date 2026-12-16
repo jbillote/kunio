@@ -7,7 +7,7 @@ use rustls::ClientConfig;
 pub const DMM_HOST: &str = "apidgp-gameplayer.games.dmm.com";
 pub const CLIENT_VERSION: &str = "5.5.22";
 
-/// TLS configuration for DMM server certificate verification using a standard web root certificate 
+/// TLS configuration for DMM server certificate verification using a standard web root certificate
 pub fn dmm_tls_config() -> Arc<ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
@@ -90,7 +90,7 @@ pub fn parse_response(resp: &[u8]) -> Result<(u16, Vec<u8>), String> {
     } else {
         body.to_vec()
     };
-    
+
     Ok((status, body))
 }
 
@@ -105,7 +105,7 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
             .trim();
         let size = usize::from_str_radix(size_str, 16).ok()?;
         b = &b[line_end + 2..];
-        
+
         if size == 0 {
             return Some(output);
         }

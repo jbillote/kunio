@@ -50,7 +50,7 @@ impl Server {
         let uptime_mins = self.uptime_ms / 60_000;
         if uptime_mins >= 60 {
             quality += 150;
-        } else if uptime_mins > 0  && uptime_mins < 10 {
+        } else if uptime_mins > 0 && uptime_mins < 10 {
             quality = quality.saturating_sub(200);
         }
 
