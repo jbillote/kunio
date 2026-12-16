@@ -323,6 +323,59 @@ impl OvpnConfig {
     }
 }
 
+/// If the .ovpn file references other files in this folder, such as ca.cert, ta.key,
+/// or username/password files, combine their contents into a single file.
+/// If a username/password file exists, return the (username, password) pair separately.
+pub fn inline_external_files(text: &str, dir: &Path) -> Result<(String, Option<(String, String)>), String> {
+    let mut out = String::new();
+    let mut creds = None;
+    let mut in_block = false;
+
+    for line in text.lines() {
+        let l = line.trim();
+
+        if l.starts_with("</") {
+            in_block = false;
+        } else if l.starts_with('<') {
+            in_block = !l.contains("</");
+        }
+
+        let parts: Vec<&str> = l.split_whitespace().collect();
+        let file_arg = parts.get(1).filter(|a| **a != "[inline]");
+
+        match (in_block, parts.first().copied(), file_arg) {
+            (false, Some(tag @ ("ca" | "cert" | "key" | "tls-auth" | "tls-crypt")), Some(f)) => {
+                let content = std::fs::read_to_string(dir.join(f))
+                    .map_err(|e| format!("Unable to read {f}: {e}"))?;
+                out.push_str(&format!("<{tag}>\n{}\n</{tag}>\n", content.trim()));
+
+                if tag == "tls-auth" {
+                    if let Some(kd) = parts.get(2) {
+                        out.push_str(&format!("key-direction {kd}\n"));
+                    }
+                }
+            }
+            (false, Some("auth-user-pass"), Some(f)) => {
+                let content = std::fs::read_to_string(dir.join(f))
+                    .map_err(|e| format!("Unable to read {f}: {e}"))?;
+                let mut it = content.lines();
+                
+                if let (Some(u), Some(p)) = (it.next(), it.next()) {
+                    creds = Some((u.trim().to_string(), p.trim_end().to_string()));
+                }
+
+                out.push_str("auth-user-pass\n");
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    Ok((out, creds))
+}
+
 fn rand_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).expect("OS random number generator");
