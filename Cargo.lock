@@ -3886,22 +3886,7 @@ dependencies = [
 name = "kunio-http"
 version = "0.1.0"
 dependencies = [
- "aes",
- "base64 0.22.1",
- "cbc",
- "getrandom 0.2.17",
- "hmac",
- "httparse",
- "md-5",
- "native-tls",
- "ring",
  "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha1",
- "smoltcp",
- "ureq",
  "webpki-roots 0.26.11",
 ]
 
@@ -3909,24 +3894,11 @@ dependencies = [
 name = "kunio-netstack"
 version = "0.1.0"
 dependencies = [
- "aes",
- "base64 0.22.1",
- "cbc",
  "getrandom 0.2.17",
- "hmac",
- "httparse",
  "kunio-http",
- "md-5",
- "native-tls",
- "ring",
  "rustls",
- "rustls-pemfile",
- "serde",
  "serde_json",
- "sha1",
  "smoltcp",
- "ureq",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
